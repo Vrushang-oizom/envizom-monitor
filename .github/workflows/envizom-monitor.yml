@@ -2,7 +2,7 @@ name: Envizom Monitor
 
 on:
   schedule:
-    - cron: "*/10 * * * *"        # every 5 minutes (GitHub's minimum; runs can be delayed a few minutes)
+    - cron: "*/15 * * * *"        # every 5 minutes (GitHub's minimum; runs can be delayed a few minutes)
   workflow_dispatch:              # "Run workflow" button for manual testing
     inputs:
       simulate_down:
