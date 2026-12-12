@@ -26,7 +26,10 @@ Configuration (environment variables or a .env file next to this script):
     LOGIN_USER_SELECTOR / LOGIN_PASS_SELECTOR / LOGIN_SUBMIT_SELECTOR / LOGIN_SUCCESS_SELECTOR /
     LOGIN_CHECKBOX_SELECTOR (the login ticks the "I accept the Terms and Conditions" box automatically)
                         optional CSS selectors if auto-detection of the login form fails
-    REMIND_EVERY        while still down, re-alert every N seconds, default 1800 (0 = never)
+    DATA_API_URL        device data API called after login (with the login token); default
+                        https://envapi.oizom.com/devices/data/v2?deviceIds=*&processType=latest&userId=2143
+                        set to empty to skip. HTTP 5xx / no response = Envizom not working.
+    REMIND_EVERY      while still down, re-alert every N seconds, default 1800 (0 = never)
     GCHAT_STATUS_WEBHOOK_URL  optional second Google Chat webhook that gets a daily
                         "Still running fine" message
     HEARTBEAT_TIME      local time (HH:MM, 24h) to send the daily message, default 09:00
@@ -38,6 +41,7 @@ import os
 import socket
 import sys
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -91,6 +95,12 @@ def check_site(url, timeout_s, expect_selector=None):
         page = browser.new_page(ignore_https_errors=False)
         js_errors = []
         page.on("pageerror", lambda e: js_errors.append(str(e)))
+        # every API (XHR/fetch) response the app gets: login call, v2 data calls, ...
+        api_calls = []
+        page.on("response", lambda r: _record_api(r, api_calls))
+        # remember the auth headers the app sends to envapi, so we can call the data API ourselves
+        api_headers = {}
+        page.on("request", lambda r: _record_api_headers(r, api_headers))
         stage = {"now": "loading the page"}
         try:
             t0 = time.time()
@@ -131,9 +141,24 @@ def check_site(url, timeout_s, expect_selector=None):
             # ---- login check (only if credentials are configured)
             if os.environ.get("ENVIZOM_EMAIL") and os.environ.get("ENVIZOM_PASSWORD"):
                 stage["now"] = "logging in"
-                ok, reason = do_login(page, details)
+                ok, reason = do_login(page, details, api_calls)
                 if not ok:
                     return _fail(page, reason, details)
+
+            # ---- call the device data API (needs the login token, so only after login)
+            data_url = os.environ.get("DATA_API_URL", DEFAULT_DATA_API_URL)
+            if data_url and "login_time_s" in details:
+                stage["now"] = "calling the data API"
+                ok, reason = check_data_api(page, data_url, api_headers, details)
+                if not ok:
+                    return _fail(page, reason, details)
+
+            # ---- any v2 API call that failed with a server error (500, 502, ...) = Envizom not working
+            bad = next((c for c in api_calls if "/v2/" in c["path"] and c["status"] >= 500), None)
+            if bad:
+                details["failure_type"] = "api_error"
+                return _fail(page, f"Envizom API is not working - v2 call returned HTTP {bad['status']} "
+                                   f"({bad['method']} {bad['path']})", details)
 
             details["title"] = page.title()
             return True, "OK", details, None
@@ -250,8 +275,97 @@ def _first_visible(page, selectors):
     return None
 
 
-def do_login(page, details):
+API_SKIP_HOSTS = ("google", "clarity.ms", "intercom", "gstatic", "doubleclick", "cloudflare")
+LOGIN_URL_WORDS = ("login", "signin", "sign-in", "auth", "token", "session")
+DEFAULT_DATA_API_URL = "https://envapi.oizom.com/devices/data/v2?deviceIds=*&processType=latest&userId=2143"
+# request headers never copied when replaying the app's API auth
+SKIP_HEADERS = {"host", "content-length", "content-type", "accept-encoding", "connection", "cookie",
+                "origin", "referer", "user-agent", "accept", "accept-language"}
+
+
+def _record_api_headers(req, api_headers):
+    """Keep the auth-type headers (Authorization, x-access-token, ...) the app sends to envapi."""
+    try:
+        if "envapi." not in req.url or req.resource_type not in ("xhr", "fetch"):
+            return
+        h = {k: v for k, v in req.headers.items() if k.lower() not in SKIP_HEADERS and not k.startswith(":")
+             and not k.lower().startswith("sec-")}
+        if h:
+            api_headers.clear()
+            api_headers.update(h)
+    except Exception:
+        pass
+
+
+def check_data_api(page, url, api_headers, details):
+    """Call the device data API with the logged-in session. Returns (ok, reason)."""
+    short = urllib.parse.urlsplit(url).path
+    # the dashboard may still be firing its first API calls; give it a moment to send one
+    for _ in range(10):
+        if api_headers:
+            break
+        page.wait_for_timeout(500)
+    try:
+        t0 = time.time()
+        r = page.request.get(url, headers=dict(api_headers), timeout=30000)
+        details["data_api_time_s"] = round(time.time() - t0, 1)
+        details["data_api_status"] = r.status
+    except Exception as e:
+        details["failure_type"] = "api_error"
+        return False, f"Envizom API is not working - data API ({short}) did not respond: {str(e).splitlines()[0][:150]}"
+    if r.status >= 500:
+        details["failure_type"] = "api_error"
+        return False, f"Envizom API is not working - data API ({short}) returned HTTP {r.status}"
+    if r.status in (401, 403):
+        return False, (f"Data API ({short}) refused access (HTTP {r.status}) after a successful login - "
+                       f"the login token was not accepted")
+    if r.status >= 400:
+        return False, f"Data API ({short}) returned HTTP {r.status}"
+    try:
+        r.json()
+    except Exception:
+        details["failure_type"] = "api_error"
+        return False, f"Envizom API is not working - data API ({short}) returned HTTP {r.status} but not valid data"
+    return True, "OK"
+WRONG_PASSWORD_STATUSES = (400, 401, 403, 404)
+
+
+def _record_api(resp, api_calls):
+    """Remember API (XHR/fetch) responses from Envizom's own servers."""
+    try:
+        req = resp.request
+        if req.resource_type not in ("xhr", "fetch"):
+            return
+        u = urllib.parse.urlsplit(resp.url)
+        if any(h in u.netloc for h in API_SKIP_HOSTS):
+            return
+        api_calls.append({"method": req.method, "host": u.netloc, "path": u.path,
+                          "status": resp.status, "t": time.time()})
+    except Exception:
+        pass
+
+
+def _login_api_error(new_calls):
+    """Look at API calls made after LOG IN was pressed. Returns (failure_type, reason) or None."""
+    for c in new_calls:
+        is_login_call = c["method"] == "POST" or any(w in c["path"].lower() for w in LOGIN_URL_WORDS)
+        if not is_login_call:
+            continue
+        if c["status"] in WRONG_PASSWORD_STATUSES:
+            return ("login_wrong_password",
+                    f"Login failed - wrong email or password (login API returned HTTP {c['status']}). "
+                    f"The account password may have changed - update the ENVIZOM_PASSWORD secret.")
+        if c["status"] >= 500:
+            return ("api_error",
+                    f"Envizom API is not working - login call returned HTTP {c['status']} "
+                    f"({c['method']} {c['path']})")
+    return None
+
+
+def do_login(page, details, api_calls=None):
     """Fill in the login form and confirm we get past it. Returns (ok, reason)."""
+    if api_calls is None:
+        api_calls = []
     email = os.environ["ENVIZOM_EMAIL"]
     password = os.environ["ENVIZOM_PASSWORD"]
     login_timeout = int(os.environ.get("LOGIN_TIMEOUT", "30"))
@@ -301,6 +415,7 @@ def do_login(page, details):
         else:
             details["login_debug"] = describe_form(page)
             return False, "Login: LOG IN button stayed disabled after filling the form"
+    calls_before = len(api_calls)
     clicked = False
     if btn is not None:
         for kw in ({}, {"force": True}):
@@ -320,6 +435,11 @@ def do_login(page, details):
     deadline = time.time() + login_timeout
     while time.time() < deadline:
         page.wait_for_timeout(1000)
+        # did the login API answer with an error? (404/401 = wrong password, 5xx = Envizom down)
+        api_err = _login_api_error(api_calls[calls_before:])
+        if api_err:
+            details["failure_type"], reason = api_err
+            return False, reason
         try:
             if success_sel:
                 if page.locator(success_sel).first.is_visible():
@@ -335,7 +455,9 @@ def do_login(page, details):
                 if hit and time.time() - t0 > 2:
                     snippet = next((l.strip() for l in page.inner_text("body").splitlines()
                                     if hit in l.lower()), hit)
-                    return False, f'Login failed - page says: "{snippet[:120]}"'
+                    details["failure_type"] = "login_wrong_password"
+                    return False, (f'Login failed - wrong email or password (page says: "{snippet[:120]}"). '
+                                   f"The account password may have changed - update the ENVIZOM_PASSWORD secret.")
         except Exception:
             pass  # page navigating; keep waiting
     else:
@@ -377,9 +499,15 @@ def send_gchat(webhook, text):
         return False
 
 
-def down_message(url, reason, details, attempts):
+def down_title(details, still=False):
+    if details.get("failure_type") == "login_wrong_password":
+        return "*Envizom Login still Failing - Wrong Password*" if still else "*Envizom Login Failed - Wrong Password*"
+    return "*Envizom still not Working*" if still else "*Envizom not Working*"
+
+
+def down_message(url, reason, details, attempts, still=False):
     return "\n".join([
-        "*Envizom not Working*",
+        down_title(details, still),
         f"*Problem:* {reason}",
         f"*Detected:* {now()}",
     ])
@@ -437,7 +565,8 @@ def run_check(conf, state):
     url = conf["url"]
     ok, reason, details, shot = check_site(url, conf["timeout"], conf["selector"])
     attempts = 1
-    if not ok and conf["retry_delay"] > 0:
+    # no re-check for a wrong password: retrying it would only risk locking the account
+    if not ok and conf["retry_delay"] > 0 and details.get("failure_type") != "login_wrong_password":
         log(f"First check failed: {reason}. Re-checking in {conf['retry_delay']}s...")
         time.sleep(conf["retry_delay"])
         ok, reason, details, shot = check_site(url, conf["timeout"], conf["selector"])
@@ -445,6 +574,8 @@ def run_check(conf, state):
 
     if ok:
         login = f", login OK in {details['login_time_s']}s" if "login_time_s" in details else ""
+        if "data_api_status" in details:
+            login += f", data API HTTP {details['data_api_status']} in {details['data_api_time_s']}s"
         log(f"UP   - {url} - {details.get('load_time_s')}s, HTTP {details.get('http_status')}{login}")
         if state["status"] == "down":
             send_gchat(conf["webhook"], up_message(url, state.get("down_since"), details))
@@ -456,9 +587,7 @@ def run_check(conf, state):
         first_failure = state["status"] != "down"
         remind_due = conf["remind"] > 0 and time.time() - state.get("last_alert", 0) >= conf["remind"]
         if first_failure or remind_due:
-            msg = down_message(url, reason, details, attempts)
-            if not first_failure:
-                msg = msg.replace("Envizom not Working", "Envizom still not Working")
+            msg = down_message(url, reason, details, attempts, still=not first_failure)
             if send_gchat(conf["webhook"], msg):
                 state["last_alert"] = time.time()
         if first_failure:
