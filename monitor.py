@@ -308,6 +308,16 @@ def check_data_api(page, url, api_headers, details):
         if api_headers:
             break
         page.wait_for_timeout(500)
+    # use the logged-in user's id instead of a hardcoded one (userId must match the login token,
+    # otherwise the API answers HTTP 428)
+    try:
+        uid = page.evaluate("localStorage.getItem('ez-oz-user-id')")
+    except Exception:
+        uid = None
+    if uid and str(uid).strip('"').isdigit():
+        uid = str(uid).strip('"')
+        url = re.sub(r"userId=\d+", f"userId={uid}", url)
+        details["data_api_user"] = uid
     try:
         t0 = time.time()
         r = page.request.get(url, headers=dict(api_headers), timeout=60000)
@@ -323,7 +333,7 @@ def check_data_api(page, url, api_headers, details):
         return False, (f"Data API ({short}) refused access (HTTP {r.status}) after a successful login - "
                        f"the login token was not accepted")
     if r.status >= 400:
-        return False, f"Data API ({short}) returned HTTP {r.status}"
+        return False, f"Data API ({short}) returned HTTP {r.status}: {r.text()[:150]}"
     try:
         r.json()
     except Exception:
