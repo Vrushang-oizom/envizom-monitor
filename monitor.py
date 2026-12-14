@@ -31,13 +31,16 @@ Configuration (environment variables or a .env file next to this script):
                         set to empty to skip. HTTP 5xx / no response = Envizom not working.
     REMIND_EVERY      while still down, re-alert every N seconds, default 1800 (0 = never)
     GCHAT_STATUS_WEBHOOK_URL  optional second Google Chat webhook that gets a daily
-                        "Still running fine" message
+                        "Still running fine" message. 4xx errors (incl. wrong password) are also
+                        sent here instead of to GCHAT_WEBHOOK_URL; 5xx / no response still go
+                        to GCHAT_WEBHOOK_URL.
     HEARTBEAT_TIME      local time (HH:MM, 24h) to send the daily message, default 09:00
 """
 
 import argparse
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -561,6 +564,14 @@ def maybe_send_heartbeat(conf, state, ok, details):
         state["last_heartbeat"] = today
 
 
+def is_client_error(reason, details):
+    """True for 4xx failures (incl. wrong password). These go to the status chat, not the alerts group."""
+    if details.get("failure_type") == "login_wrong_password":
+        return True
+    m = re.search(r"HTTP (\d{3})", reason or "")
+    return bool(m) and 400 <= int(m.group(1)) < 500
+
+
 def run_check(conf, state):
     url = conf["url"]
     ok, reason, details, shot = check_site(url, conf["timeout"], conf["selector"])
@@ -578,18 +589,27 @@ def run_check(conf, state):
             login += f", data API HTTP {details['data_api_status']} in {details['data_api_time_s']}s"
         log(f"UP   - {url} - {details.get('load_time_s')}s, HTTP {details.get('http_status')}{login}")
         if state["status"] == "down":
-            send_gchat(conf["webhook"], up_message(url, state.get("down_since"), details))
-        state.update(status="up", down_since=None, last_alert=0)
+            # recovery message goes to the same chat that got the failure alert
+            hook = conf["status_webhook"] if state.get("alert_channel") == "status" and conf["status_webhook"] \
+                else conf["webhook"]
+            send_gchat(hook, up_message(url, state.get("down_since"), details))
+        state.update(status="up", down_since=None, last_alert=0, alert_channel=None)
     else:
         log(f"DOWN - {url} - {reason}" + (f" (screenshot: {shot})" if shot else ""))
         if details.get("login_debug"):
             log("Login page elements found:\n" + details["login_debug"])
+        # 4xx errors -> status chat (where "Envizom is working" is sent); 5xx / no response -> alerts group
+        channel = "status" if is_client_error(reason, details) and conf["status_webhook"] else "alerts"
+        hook = conf["status_webhook"] if channel == "status" else conf["webhook"]
         first_failure = state["status"] != "down"
+        channel_changed = not first_failure and state.get("alert_channel") != channel
         remind_due = conf["remind"] > 0 and time.time() - state.get("last_alert", 0) >= conf["remind"]
-        if first_failure or remind_due:
-            msg = down_message(url, reason, details, attempts, still=not first_failure)
-            if send_gchat(conf["webhook"], msg):
+        if first_failure or channel_changed or remind_due:
+            is_new = first_failure or channel_changed
+            msg = down_message(url, reason, details, attempts, still=not is_new)
+            if send_gchat(hook, msg):
                 state["last_alert"] = time.time()
+                state["alert_channel"] = channel
         if first_failure:
             state["down_since"] = time.time()
         state["status"] = "down"
